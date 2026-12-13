@@ -16,6 +16,6 @@ If no path is passed, the script looks for `../tools/testkey_rsa4096.pem`.
 
 ## Automatic GitHub releases
 
-Every push to `main` builds a signed APK and publishes a GitHub prerelease tagged with that commit's SHA. The workflow increments `versionCode` for each run so later releases can update earlier installs.
+Every push to `main` builds a signed APK and publishes a full GitHub release tagged `v1.0.<run number>`. The APK's `versionName` and `versionCode` advance with each run so later releases can update earlier installs.
 
 The repository stores the Toast-Machine APK signing keystore and its password as Actions secrets named `APK_SIGNING_KEYSTORE_BASE64` and `APK_SIGNING_KEY_PASSWORD`. The workflow downloads the public AOSP AVB test key at build time and verifies its SHA-256; neither key is committed as a source file. The APK itself embeds the AOSP test key because it needs it to resign AVB metadata.

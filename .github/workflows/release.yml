@@ -38,8 +38,11 @@ jobs:
           $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'AndroidManifest.xml'
           $manifest = [IO.File]::ReadAllText($manifestPath)
           $versionCodePattern = [regex]::new('android:versionCode="\d+"')
-          if (!$versionCodePattern.IsMatch($manifest)) { throw 'Could not find android:versionCode in AndroidManifest.xml.' }
+          $versionNamePattern = [regex]::new('android:versionName="[^"]+"')
+          if (!$versionCodePattern.IsMatch($manifest) -or !$versionNamePattern.IsMatch($manifest)) { throw 'Could not find app version fields in AndroidManifest.xml.' }
+          $versionName = "1.0.$env:GITHUB_RUN_NUMBER"
           $manifest = $versionCodePattern.Replace($manifest, "android:versionCode=`"$env:GITHUB_RUN_NUMBER`"", 1)
+          $manifest = $versionNamePattern.Replace($manifest, "android:versionName=`"$versionName`"", 1)
           [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
 
       - name: Fetch and verify the AOSP AVB test key
@@ -64,16 +67,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "build-$env:GITHUB_SHA"
+          $version = "1.0.$env:GITHUB_RUN_NUMBER"
+          $tag = "v$version"
           $apk = Join-Path $env:GITHUB_WORKSPACE 'X320-Testkey-Image-Resigner.apk'
-          $title = "X320 Testkey Image Resigner build $($env:GITHUB_SHA.Substring(0, 12))"
-          $notes = "Automated APK build from commit $env:GITHUB_SHA on main. The APK embeds the public AOSP AVB test key required by the app."
+          $title = "X320 Testkey Image Resigner $tag"
+          $notes = "Automated stable APK release from commit $env:GITHUB_SHA on main. The APK embeds the public AOSP AVB test key required by the app."
 
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $apk --clobber --repo $env:GITHUB_REPOSITORY
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease=false --latest
           } else {
-            gh release create $tag $apk --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease --target $env:GITHUB_SHA
+            gh release create $tag $apk --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --latest --target $env:GITHUB_SHA
           }
 
       - name: Remove signing material from runner workspace
