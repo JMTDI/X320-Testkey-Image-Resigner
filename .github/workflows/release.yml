@@ -1,0 +1,86 @@
+name: Build and release APK
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare release version and APK signing key
+        shell: pwsh
+        env:
+          APK_SIGNING_KEYSTORE_BASE64: ${{ secrets.APK_SIGNING_KEYSTORE_BASE64 }}
+          APK_SIGNING_KEY_PASSWORD: ${{ secrets.APK_SIGNING_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:APK_SIGNING_KEYSTORE_BASE64) -or [string]::IsNullOrWhiteSpace($env:APK_SIGNING_KEY_PASSWORD)) {
+            throw 'Configure APK_SIGNING_KEYSTORE_BASE64 and APK_SIGNING_KEY_PASSWORD as repository Actions secrets.'
+          }
+
+          $buildDir = Join-Path $env:GITHUB_WORKSPACE 'build'
+          [IO.Directory]::CreateDirectory($buildDir) | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path $buildDir 'toast-machine-signing.p12'), [Convert]::FromBase64String($env:APK_SIGNING_KEYSTORE_BASE64))
+          [IO.File]::WriteAllText((Join-Path $buildDir 'toast-machine-signing-password.txt'), $env:APK_SIGNING_KEY_PASSWORD)
+
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'AndroidManifest.xml'
+          $manifest = [IO.File]::ReadAllText($manifestPath)
+          $versionCodePattern = [regex]::new('android:versionCode="\d+"')
+          if (!$versionCodePattern.IsMatch($manifest)) { throw 'Could not find android:versionCode in AndroidManifest.xml.' }
+          $manifest = $versionCodePattern.Replace($manifest, "android:versionCode=`"$env:GITHUB_RUN_NUMBER`"", 1)
+          [IO.File]::WriteAllText($manifestPath, $manifest, [Text.UTF8Encoding]::new($false))
+
+      - name: Fetch and verify the AOSP AVB test key
+        shell: pwsh
+        env:
+          AOSP_AVB_KEY_URL: https://android.googlesource.com/platform/external/avb/+/refs/heads/android14-release/test/data/testkey_rsa4096.pem?format=TEXT
+          AOSP_AVB_KEY_SHA256: 6a224754880a57ab9cbd308267cd157d94cf05a1c8cb851aec4090e045d24121
+        run: |
+          $encodedPath = Join-Path $env:RUNNER_TEMP 'testkey_rsa4096.b64'
+          $keyPath = Join-Path $env:RUNNER_TEMP 'testkey_rsa4096.pem'
+          Invoke-WebRequest -Uri $env:AOSP_AVB_KEY_URL -OutFile $encodedPath
+          [IO.File]::WriteAllBytes($keyPath, [Convert]::FromBase64String([IO.File]::ReadAllText($encodedPath)))
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $keyPath).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:AOSP_AVB_KEY_SHA256) { throw 'Downloaded AOSP AVB key failed SHA-256 verification.' }
+
+      - name: Build APK
+        shell: pwsh
+        run: ./build.ps1 -AvbSigningKeyPath "$env:RUNNER_TEMP/testkey_rsa4096.pem"
+
+      - name: Publish per-commit prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-$env:GITHUB_SHA"
+          $apk = Join-Path $env:GITHUB_WORKSPACE 'X320-Testkey-Image-Resigner.apk'
+          $title = "X320 Testkey Image Resigner build $($env:GITHUB_SHA.Substring(0, 12))"
+          $notes = "Automated APK build from commit $env:GITHUB_SHA on main. The APK embeds the public AOSP AVB test key required by the app."
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $apk --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag $apk --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease --target $env:GITHUB_SHA
+          }
+
+      - name: Remove signing material from runner workspace
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'build/toast-machine-signing.p12') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'build/toast-machine-signing-password.txt') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'testkey_rsa4096.pem') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'testkey_rsa4096.b64') -Force -ErrorAction SilentlyContinue
