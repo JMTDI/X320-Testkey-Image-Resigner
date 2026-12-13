@@ -62,7 +62,7 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -AvbSigningKeyPath "$env:RUNNER_TEMP/testkey_rsa4096.pem"
 
-      - name: Publish per-commit prerelease
+      - name: Publish stable versioned release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,7 +76,7 @@ jobs:
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $apk --clobber --repo $env:GITHUB_REPOSITORY
-            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease=false --latest
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --prerelease=false
           } else {
             gh release create $tag $apk --repo $env:GITHUB_REPOSITORY --title $title --notes $notes --latest --target $env:GITHUB_SHA
           }
