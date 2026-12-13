@@ -1,0 +1,17 @@
+/build/
+/*.apk
+/*.idsig
+/*.p12
+/*-password.txt
+/testkey_rsa4096.pem
+*.pk8
+
+# Local test harnesses and device-specific result files
+/TestAvbPair.java
+/TestStockFirmware.java
+/test_backup.py
+/backup-test-results.txt
+/full-test-results.md
+/java-avb-results.txt
+/jtech-live-verification.json
+/unicorn-*-results.txt
