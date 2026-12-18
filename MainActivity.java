@@ -23,14 +23,12 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.FileOutputStream;
-import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.Arrays;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
@@ -149,6 +147,10 @@ public final class MainActivity extends Activity {
         try {
             AvbPair.validateCurrentPair(stockBoot, stockVbmeta, key);
             AvbPair.validatePatchedKernel(input, stockBoot);
+            // stockBoot is boot-partition sized (tens to 100+ MB on this device) and is not
+            // read again; drop the reference before create() so the garbage collector can
+            // reclaim it while create() runs, instead of three such buffers being live at once.
+            stockBoot = null;
             pair = AvbPair.create(input, stockVbmeta, key, bootSize);
         } catch (Exception e) {
             throw new IOException("Could not produce a correctly signed AVB pair.", e);
@@ -200,6 +202,11 @@ public final class MainActivity extends Activity {
         writeBytes(stockVbmeta, oldVbmeta);
         publishBytes(oldBoot, bootName + "-stock-backup.img");
         publishBytes(oldVbmeta, vbmetaName + "-stock-backup.img");
+        // Both stock images are now saved to disk and published; the in-memory copies are not
+        // read again (restore verification below re-reads the partitions and compares them against
+        // these files on disk, streaming, instead of comparing two more full-size byte arrays).
+        oldBoot = null;
+        oldVbmeta = null;
         File boot = new File(getCacheDir(), "magisk-boot.img");
         File vbmeta = new File(getCacheDir(), "magisk-vbmeta.img");
         if (boot.length() != bootSize || vbmeta.length() != vbmetaSize)
@@ -211,8 +218,8 @@ public final class MainActivity extends Activity {
             runRoot("/system/bin/blockdev --setrw /dev/block/by-name/" + vbmetaName + " && /system/bin/blockdev --setrw /dev/block/by-name/" + bootName);
             runRoot("/system/bin/dd if=" + vbmeta.getAbsolutePath() + " of=/dev/block/by-name/" + vbmetaName + " bs=4096 conv=fsync");
             runRoot("/system/bin/dd if=" + boot.getAbsolutePath() + " of=/dev/block/by-name/" + bootName + " bs=1048576 conv=fsync");
-            newPairVerified = Arrays.equals(readRootPartition(bootName, bootSize), Files.readAllBytes(boot.toPath()))
-                    && Arrays.equals(readRootPartition(vbmetaName, vbmetaSize), Files.readAllBytes(vbmeta.toPath()));
+            newPairVerified = partitionMatchesFile(bootName, boot, bootSize)
+                    && partitionMatchesFile(vbmetaName, vbmeta, vbmetaSize);
             if (!newPairVerified) throw new IOException("Partition readback does not match the prepared images.");
         } catch (IOException failure) {
             operationFailure = failure;
@@ -220,8 +227,8 @@ public final class MainActivity extends Activity {
                 runRoot("/system/bin/blockdev --setrw /dev/block/by-name/" + vbmetaName + " && /system/bin/blockdev --setrw /dev/block/by-name/" + bootName);
                 runRoot("/system/bin/dd if=" + stockVbmeta.getAbsolutePath() + " of=/dev/block/by-name/" + vbmetaName + " bs=4096 conv=fsync");
                 runRoot("/system/bin/dd if=" + stockBoot.getAbsolutePath() + " of=/dev/block/by-name/" + bootName + " bs=1048576 conv=fsync");
-                if (!Arrays.equals(oldBoot, readRootPartition(bootName, bootSize))
-                        || !Arrays.equals(oldVbmeta, readRootPartition(vbmetaName, vbmetaSize)))
+                if (!partitionMatchesFile(bootName, stockBoot, bootSize)
+                        || !partitionMatchesFile(vbmetaName, stockVbmeta, vbmetaSize))
                     throw new IOException("Stock partition readback does not match the saved copies.");
             } catch (IOException error) {
                 restoreFailure = error;
@@ -283,6 +290,43 @@ public final class MainActivity extends Activity {
         } finally {
             root.destroy();
         }
+    }
+
+    // Compares a partition's contents against a file of the same expected size without holding
+    // a full copy of either side in memory: readback verification previously materialized two
+    // partition-sized byte arrays (one via readRootPartition, one via Files.readAllBytes) for
+    // this comparison alone, on top of whatever else was already live, which is what pushed
+    // this app's heap usage over the device's limit.
+    private boolean partitionMatchesFile(String name, File file, int size) throws IOException {
+        if (file.length() != size) return false;
+        Process root = new ProcessBuilder("su", "-c", "/system/bin/cat /dev/block/by-name/" + name)
+                .redirectError(new File("/dev/null")).start();
+        try (InputStream partition = root.getInputStream();
+             InputStream expected = new java.io.FileInputStream(file)) {
+            byte[] partitionChunk = new byte[65536];
+            byte[] fileChunk = new byte[65536];
+            int remaining = size;
+            while (remaining > 0) {
+                int chunk = Math.min(partitionChunk.length, remaining);
+                if (readFully(partition, partitionChunk, chunk) != chunk
+                        || readFully(expected, fileChunk, chunk) != chunk) return false;
+                for (int i = 0; i < chunk; i++) if (partitionChunk[i] != fileChunk[i]) return false;
+                remaining -= chunk;
+            }
+            return waitFor(root) == 0;
+        } finally {
+            root.destroy();
+        }
+    }
+
+    private static int readFully(InputStream input, byte[] buffer, int length) throws IOException {
+        int total = 0;
+        while (total < length) {
+            int count = input.read(buffer, total, length - total);
+            if (count == -1) break;
+            total += count;
+        }
+        return total;
     }
 
     private int partitionSize(String name) throws IOException {

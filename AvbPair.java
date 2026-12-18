@@ -21,7 +21,10 @@ final class AvbPair {
     static Pair create(byte[] patchedBoot, byte[] stockVbmeta, byte[] privateKeyDer, int bootPartitionSize) throws Exception {
         if (patchedBoot.length != bootPartitionSize || stockVbmeta.length < 256)
             throw new IOException("Image sizes do not match the active partitions.");
-        byte[] boot = patchedBoot.clone();
+        // Mutate the caller's array in place instead of cloning: this method is only ever
+        // called from MainActivity.preparePair(), which does not read patchedBoot afterward,
+        // and a boot partition-sized clone here nearly doubled peak heap usage.
+        byte[] boot = patchedBoot;
         if (!ascii(boot, 0, "ANDROID!") || littleInt(boot, 40) != 4 || littleInt(boot, 8) != 46775540)
             throw new IOException("Magisk image does not contain the expected Android boot v4 kernel.");
         int footer = boot.length - 64;
@@ -30,12 +33,15 @@ final class AvbPair {
         if (contentSize <= 0 || contentSize > footer || vbOffset < contentSize || vbOffset > footer
                 || vbSize < 256 || vbSize > footer - vbOffset)
             throw new IOException("Magisk image has invalid footer bounds.");
-        byte[] content = Arrays.copyOf(boot, (int) contentSize);
+        // contentSize <= vbOffset always holds (checked above), so boot[0, contentLength) is never
+        // mutated by the vbOffset write below; hash it in place instead of copying another
+        // partition-sized array just to digest it.
+        int contentLength = (int) contentSize;
         byte[] inner = Arrays.copyOfRange(boot, (int) vbOffset, (int) (vbOffset + vbSize));
-        patchBootDescriptor(inner, content);
+        patchBootDescriptor(inner, boot, contentLength);
         System.arraycopy(inner, 0, boot, (int) vbOffset, inner.length);
         byte[] top = Arrays.copyOf(stockVbmeta, (int) (256L + longAt(stockVbmeta, 12) + longAt(stockVbmeta, 20)));
-        patchBootDescriptor(top, content);
+        patchBootDescriptor(top, boot, contentLength);
         sign(top, privateKeyDer);
         byte[] vbmeta = new byte[stockVbmeta.length];
         System.arraycopy(top, 0, vbmeta, 0, top.length);
@@ -102,7 +108,8 @@ final class AvbPair {
                         throw new IOException("Unsupported active boot descriptor.");
                     java.security.MessageDigest d=java.security.MessageDigest.getInstance("SHA-256");
                     d.update(vbmeta,at+132+nameSize,saltSize);
-                    byte[] actual=d.digest(Arrays.copyOf(boot,(int)imageSize));
+                    d.update(boot,0,(int)imageSize);
+                    byte[] actual=d.digest();
                     if (!Arrays.equals(actual,Arrays.copyOfRange(vbmeta,at+132+nameSize+saltSize,at+132+nameSize+saltSize+digestSize)))
                         throw new IOException("Active boot does not match its vbmeta descriptor.");
                     found++;
@@ -113,7 +120,9 @@ final class AvbPair {
         if(found!=1)throw new IOException("Active vbmeta must have one boot hash descriptor.");
     }
 
-    private static void patchBootDescriptor(byte[] image, byte[] content) throws Exception {
+    // `source`/`sourceLength` describe the boot content to hash (a prefix of the live boot
+    // image buffer); callers no longer need to materialize a separate partition-sized copy.
+    private static void patchBootDescriptor(byte[] image, byte[] source, int sourceLength) throws Exception {
         Header h = new Header(image);
         int start = 256 + h.auth + h.descOffset, end = start + h.descSize, found = 0;
         if (end > image.length) throw new IOException("Invalid AVB descriptor bounds.");
@@ -129,10 +138,11 @@ final class AvbPair {
                 if ("boot".equals(name)) {
                     if (!"sha256".equals(trimAscii(image, at + 24, 32)) || hashSize != 32)
                         throw new IOException("Unsupported boot hash descriptor.");
-                    putLong(image, at + 16, content.length);
+                    putLong(image, at + 16, sourceLength);
                     java.security.MessageDigest d = java.security.MessageDigest.getInstance("SHA-256");
                     d.update(image, at + 132 + nameSize, saltSize);
-                    byte[] hash = d.digest(content);
+                    d.update(source, 0, sourceLength);
+                    byte[] hash = d.digest();
                     System.arraycopy(hash, 0, image, at + 132 + nameSize + saltSize, hash.length);
                     found++;
                 }
